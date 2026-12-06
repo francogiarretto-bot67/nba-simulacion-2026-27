@@ -13,12 +13,7 @@ Proyecci처n de las tablas de posiciones finales y probabilidades de clasificaci�
 - `scripts/`: Scripts de extracci처n (*web scraping* en Basketball Reference), limpieza y validaci처n hist처rica 2025-26.
 - `datos/`: Bases `.rds` procesadas y congeladas al corte del 19/11/2026 para garantizar reproducibilidad exacta.
 - `resultados/`: Salidas intermedias y simulaciones guardadas.
-
-## C처mo reproducir
-
-1. Abrir `Carpeta Final porfa.Rproj` en RStudio o Positron.
-2. Instalar los paquetes necesarios:
+- 
+## Instalar los paquetes necesarios:
 
 install.packages(c("tidyverse", "rvest", "httr", "rstanarm", "ggplot2", "ggrepel", "knitr"))
-
-3. Compilar el archivo `.qmd` con el bot처n **Render**.
