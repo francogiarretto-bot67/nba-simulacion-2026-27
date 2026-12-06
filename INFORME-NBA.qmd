@@ -1,0 +1,287 @@
+---
+title: "Trabajo Grupal Final Est. Depor."
+subtitle: "Simulación de NBA"
+author: "Alex Brion, Franco Giarretto"
+date: today
+lang: es
+format:
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    colorlinks: true
+    fontsize: 10pt
+    geometry: 
+      - top=2cm
+      - bottom=2cm
+      - left=2.1cm
+      - right=2.1cm
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \setlength{\tabcolsep}{3.5pt}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(knitr)
+
+# Garantía de reproducibilidad: si no existen los .rds en resultados/, los genera
+if (!file.exists("resultados/val_2025_26.rds")) {
+  source("scripts/02_validacion_2025_26.R")
+}
+if (!file.exists("resultados/proy_2026_27.rds")) {
+  source("scripts/03_proyeccion_2026_27.R")
+}
+
+# Carga de datos base y estimaciones precalculadas
+datos_nba    <- readRDS("datos/datos_nba.rds")
+conferencias <- readRDS("datos/nba_conferencias.rds")
+ff_nba       <- readRDS("datos/four_factors_nba.rds")
+sos_nba      <- readRDS("datos/sos_arranque_nba.rds")
+
+val_26  <- readRDS("resultados/val_2025_26.rds")
+proy_27 <- readRDS("resultados/proy_2026_27.rds")
+```
+
+**LINK DEL REPOSITORIO EN GITHUB:** <https://github.com/francogiarretto-bot67/nba-simulacion-2026-27>
+
+# Pregunta y motivación
+
+La NBA es la liga profesional de básquetbol de Estados Unidos y se divide en dos fases principales: la temporada regular y la postemporada (playoffs). Este trabajo se centra en la temporada regular, la cual consiste en un calendario de 82 partidos por equipo bajo un formato de todos contra todos (donde la cantidad de enfrentamientos frente a cada rival varía según la conferencia y la división) para definir dos tablas de posiciones independientes: una para la Conferencia Este y otra para la Conferencia Oeste.
+
+Cada tabla divide a los 15 equipos de su conferencia en tres zonas según su porcentaje de victorias:
+
+**Playoffs (puestos 1 al 6):** obtienen la clasificación directa a la postemporada.
+
+**Play-in (puestos 7 al 10):** disputan un torneo eliminatorio previo donde solo dos equipos avanzan a los playoffs.
+
+**Zona de eliminación (puestos 11 al 15):** quedan eliminados de la competencia por el campeonato.
+
+Dado que las tablas de ambas conferencias no se cruzan, el nivel de exigencia para clasificar puede variar significativamente entre una y otra. Por ejemplo, en la temporada 2023-24, los Atlanta Hawks lograron acceder al play-in ocupando el puesto 10 del Este con un récord negativo de 36-46, mientras que los Houston Rockets quedaron eliminados en el puesto 11 del Oeste a pesar de haber terminado con un balance equilibrado de 41-41.
+
+A lo largo de una campaña tan extensa, es habitual que equipos que comienzan en posiciones favorables sufran caídas en su rendimiento debido a la dificultad del calendario, lesiones de jugadores clave o traspasos (trades), mientras que otros logran revertir malos comienzos. En este contexto, el presente trabajo tiene como objetivo predecir, mediante simulación, las tablas de posiciones finales de las Conferencias Este y Oeste para la temporada 2026-2027, tomando como punto de partida el rendimiento observado en el arranque de la liga (partidos disputados entre el 20 de octubre y el 19 de noviembre, aproximadamente 15 encuentros por franquicia).
+
+De esto se desprende la siguiente pregunta de investigación: ¿La tendencia que muestra un equipo en el arranque explica con certeza cómo va a terminar la temporada regular?
+
+# Datos
+
+Para construir y validar los modelos de proyección se integraron cuatro bases estructuradas a nivel de partido y de franquicia (tres obtenidas directamente mediante *web scraping* desde *Basketball Reference* y una cuarta construida a partir de los resultados iniciales), abarcando cinco temporadas regulares de la NBA desde la campaña **2022-23** hasta la **2026-27** (con fecha de corte al **19 de noviembre de 2026**).
+
+| Archivo / Fuente | Cobertura | Descripción y variables principales |
+|:-----------------------|:-----------------------|:-----------------------|
+| `datos_nba.rds` | 2022-23 a 2026-27 | Calendario y resultados extraídos mes a mes (`#schedule`) desde *Basketball Reference* (`date`, `home_team`, `away_team`, `pts_home`, `pts_away`). Incluye 1.230 partidos por temporada cerrada y el *fixture* restante sin disputar (`NA`) posterior al 19/11/2026. |
+| `nba_conferencias.rds` | 30 franquicias | Tabla maestra extraída desde las tablas de posiciones por conferencia (`#confs_standings_E` y `#confs_standings_W`) de *Basketball Reference*, asignando cada equipo al `Este` u `Oeste` para reconstruir los rankings y cupos de postemporada. |
+| `four_factors_nba.rds` | 2022-23 a 2026-27 | Los 8 *Four Factors* de Dean Oliver extraídos desde la tabla *Miscellaneous Stats* de *Basketball Reference* ($\text{eFG\%}$, $\text{TOV\%}$, $\text{ORB\%}/\text{DRB\%}$ y $\text{FT/FGA}$ en ataque y defensa). |
+| `sos_arranque_nba.rds` | Arranques 2025-26 y 2026-27 | Indicador propio de dificultad del calendario inicial ($\text{SoS}_{\text{arranque}}$), partidos jugados (`PJ`), victorias (`W`) y margen neto de puntos ($\text{MOV}$) hasta el 19 de noviembre. |
+
+## Obtención, limpieza y preparación
+
+La extracción, depuración e integración de las bases se sistematizó en un flujo reproducible en R (`scripts/01_preparacion_datos.R`) mediante cuatro etapas:
+
+1.  **Extracción automatizada (*web scraping*):** Los calendarios mensuales, las posiciones por conferencia y las métricas avanzadas de eficiencia se descargaron directamente desde *Basketball Reference* mediante los paquetes `rvest` y `httr`, incorporando pausas de 4 a 5 segundos entre solicitudes para asegurar una descarga estable. Dado que el portal aloja las tablas de conferencia y *Four Factors* dentro de bloques comentados del código HTML, se eliminaron previamente las etiquetas de comentario antes de parsear las filas.
+
+2.  **Depuración de calendarios y formato de fechas:** Para garantizar la lectura uniforme de fechas en inglés independientemente de la configuración regional del sistema, se ajustó temporalmente el parámetro local (`LC_TIME = "C"`). De cada tabla mensual se descartaron los encabezados repetidos entre filas, se truncaron los registros a partir de la fila `"Playoffs"` para conservar exclusivamente la fase regular y se convirtieron los puntajes a formato numérico, dejando automáticamente como valores faltantes (`NA`) los encuentros futuros de la temporada 2026-27 listos para simular.
+
+3.  **Homogeneización de claves por franquicia:** En las tablas de conferencia y eficiencia se filtraron filas no correspondientes a franquicias (encabezados de división y la fila resumen `League Average`), se eliminaron asteriscos (`*`) y números de preclasificación (`(1)`) en los nombres de los equipos, y se renombraron las columnas duplicadas para distinguir explícitamente entre métricas ofensivas y defensivas. Esto permitió un cruce exacto (*join* 1 a 1) entre todas las tablas.
+
+4.  **Separación temporal, cálculo del SoS de arranque y reestructuración**: Para las campañas 2025-26 y 2026-27 se estableció el corte al **19 de noviembre** (\~14 a 16 partidos por franquicia): los encuentros previos se emplearon para calcular el margen promedio de puntos de los rivales enfrentados ($\text{SoS}_{\text{arranque}}$) y ajustar los parámetros del modelo, mientras que los posteriores se reservaron para la simulación. Finalmente, cada partido observado se desdobló en dos registros dirigidos (ataque contra defensa) y las variables explicativas se estandarizaron dentro de cada temporada mediante puntajes $Z$.
+
+## Variables clave y estandarización
+
+Para medir el nivel real de los equipos sin depender de su pasado, se incorporaron dos indicadores centrales:
+
+- ***Four Factors*** **de Dean Oliver (8 métricas):** Evalúan los cuatro pilares estadísticos que explican la eficiencia en el básquetbol, tanto en ataque como en defensa: porcentaje efectivo de tiro ($\text{eFG\%}$), porcentaje de pérdidas ($\text{TOV\%}$), porcentaje de rebote ofensivo y defensivo ($\text{ORB\%}$, $\text{DRB\%}$) y tasa de tiros libres ($\text{FT/FGA}$). Se utilizan porque resumen el funcionamiento táctico y técnico actual de cada plantel.
+
+- **Dificultad del calendario inicial** ($\text{SoS}_{\text{arranque}}$): Para cada equipo $k$, se calcula primero su margen neto promedio de puntos por partido ($\text{MOV}_k$) hasta el 19 de noviembre y luego se promedia dicho margen entre los $n_i$ rivales enfrentados por la franquicia $i$:
+
+  $$\text{MOV}_k = \frac{1}{n_k}\sum_{g=1}^{n_k} (\text{Pts}_{k,g} - \text{Pts}_{\text{rival},g}), \qquad \text{SoS}_i = \frac{1}{n_i}\sum_{r \in \text{Rivales}(i)} \text{MOV}_r$$
+
+  Un valor positivo ($\text{SoS}_i > 0$) indica que el equipo enfrentó rivales que en promedio superan a sus oponentes (calendario exigente), mientras que un valor negativo refleja un arranque frente a rivales más accesibles. Su inclusión evita penalizar a equipos con un inicio difícil o sobrevalorar rachas frente a oponentes débiles.
+
+Cada encuentro se desdobló en dos observaciones dirigidas (ataque $i$ contra defensa $j$) modelando los puntos anotados ($\text{Pts}_{ij}$). Además, tanto los *Four Factors* como el $\text{SoS}_{\text{arranque}}$ se estandarizaron dentro de cada temporada mediante puntajes $Z$ ($Z_{i,t} = (X_{i,t} - \bar{X}_t)/s_{X,t}$) para unificar escalas y neutralizar variaciones en el ritmo de juego entre campañas.
+
+## Limitaciones de los datos
+
+De cara a la interpretación de las proyecciones, se identifican tres limitaciones inherentes a la información disponible:
+
+- **Ausencia de información a nivel de jugador:** Las bases trabajan a escala agregada de franquicia, por lo que no incorporan bajas por lesión, descansos programados (*load management*) ni traspasos ocurridos con posterioridad al 19 de noviembre.
+- **Variabilidad muestral en los *Four Factors* en muestras cortas:** En la proyección 2026-27, las métricas de eficiencia reflejan el rendimiento acumulado en las primeras \~15 jornadas, por lo que aún contienen ruido de muestra corta en comparación con temporadas cerradas. Por su parte, en la validación retrospectiva 2025-26 se utilizaron los *Four Factors* también hasta la fecha de corte para evitar *data leakage*. En consecuencia, ambas evaluaciones comparten esa misma incertidumbre de muestra corta frente a una temporada cerrada de 82 partidos.
+- **Factores contextuales del calendario:** El modelo incorpora la ventaja de localía y la calidad promedio de los rivales iniciales, pero no controla por acumulación de fatiga (partidos en noches consecutivas o *back-to-backs*) ni distancias de viaje.
+
+# Análisis exploratorio
+
+```{r fig-exploratorio, fig.width=8, fig.height=4.0, fig.cap="Proporción de victorias vs. dificultad del arranque (SoS invertido) al 19/11/2026."}
+df_grafico <- sos_nba %>%
+  filter(periods == 2027) %>%
+  left_join(conferencias, by = "team") %>%
+  mutate(
+    prop_victorias = W_arranque / PJ_arranque,
+    etiqueta = if_else(team == "Portland Trail Blazers", "Trail Blazers", word(team, -1))
+  )
+
+p <- ggplot(df_grafico, aes(x = prop_victorias, y = SoS_arranque, color = conf)) +
+  geom_vline(xintercept = 0.50, linetype = "dashed", color = "gray55") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray55") +
+  geom_point(size = 2.8, alpha = 0.9) +
+  scale_y_reverse() +
+  scale_color_manual(values = c("Este" = "#1f78b4", "Oeste" = "#e31a1c")) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+  labs(
+    x = "Proporción de victorias en el arranque (W / PJ)",
+    y = "Dificultad del arranque (SoS en pts/partido, invertido)",
+    color = "Conferencia"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+if (requireNamespace("ggrepel", quietly = TRUE)) {
+  p + ggrepel::geom_text_repel(aes(label = etiqueta), size = 3, max.overlaps = 30, show.legend = FALSE)
+} else {
+  p + geom_text(aes(label = etiqueta), vjust = -0.7, size = 2.8, show.legend = FALSE)
+}
+```
+
+Observando la Figura 1 (proporción de victorias frente a la dificultad del arranque, $\text{SoS}_{\text{arranque}}$), se percibe una correlación negativa general: a mayor exigencia en el calendario inicial, menor tiende a ser la proporción de victorias de las franquicias. Aun así, en torno a $\text{SoS} \approx 0$ (es decir, cuando la dificultad del arranque es neutra y los rivales tienen un nivel similar al promedio) se observa una amplia varianza entre equipos. Para ilustrarlo basta contrastar a los **Wizards** ($\text{SoS} = -0{,}41$) y a los **Pistons** ($\text{SoS} = -0{,}67$): mientras los primeros obtuvieron una proporción de victorias cercana a $0{,}31$, los Pistons superaron la barrera de $0{,}70$. Esta brecha a igualdad de calendario sugiere una diferencia real de rendimiento que debería reflejarse en las posiciones finales de la temporada regular.
+
+Pasando a los valores más extremos del gráfico, se destacan los **Warriors**, que lograron sostener una proporción de victorias de $0{,}50$ aun enfrentando una dificultad de arranque muy elevada ($\text{SoS} = +2{,}24$), lo que induce la hipótesis de que poseen un nivel competitivo superior al que refleja su récord bruto. En el extremo opuesto aparecen los **Hawks**, que incluso con un calendario favorable ($\text{SoS} = -2{,}51$) ganaron un $0{,}60$ de sus encuentros, dejando abierto el interrogante de cuánto de ese arranque responde a su funcionamiento colectivo y cuánto a la accesibilidad de sus primeros rivales. En conjunto, estos patrones muestran que el porcentaje de victorias inicial mezcla nivel real con efecto calendario, justificando la necesidad de incorporar los *Four Factors* y el ajuste por $\text{SoS}_{\text{arranque}}$ en el modelado.
+
+Por último, al analizar los 226 encuentros disputados en el arranque de la temporada **2026-27** (con un promedio de $113{,}7$ puntos por equipo), llama la atención que el porcentaje de victorias locales sea exactamente del **50%**, lo cual en una muestra corta entra dentro de la variabilidad esperada. Sin embargo, al observar el marcador, los equipos locales mantienen una ventaja promedio de $+1{,}05$ puntos por partido, evidenciando que sus triunfos fueron más holgados. Este comportamiento respalda la decisión de modelar los **puntos anotados** (variable continua) en lugar de un resultado binario de victoria o derrota ($0$ o $1$), ya que permite capturar esa diferencia en el margen de anotación. Asimismo, al cruzar el porcentaje de victorias inicial con los *Four Factors*, las correlaciones más fuertes aparecen en la eficiencia de tiro (tanto permitida al rival ($\text{eFG\%}_{\text{def}}$, $r = -0{,}59$) como propia ($\text{eFG\%}_{\text{off}}$, $r = 0{,}55$)) y en el cuidado del balón en ataque ($\text{TOV\%}_{\text{off}}$, $r = -0{,}53$), confirmando su relevancia como base estructural del modelo.
+
+# Métodos
+
+*El objetivo es proyectar las posiciones finales de cada conferencia de la NBA a partir de los primeros encuentros de la temporada (corte al 19 de noviembre).* Como primera aproximación (**Modelo 1**), se evaluó un esquema basado en los récords de temporadas previas con pesos decrecientes según su antigüedad; sin embargo, se descartó por generar *inercia histórica*, ya que no capta cambios de plantel, lesiones ni reconstrucciones. Para resolverlo, se desarrolló un modelo estructural en dos etapas (**Modelo 2**) que evalúa el rendimiento actual de cada franquicia y corrige por la dificultad del calendario inicial.
+
+## Modelado en dos etapas y simulación
+
+1.  **Etapa 1 — Línea base estructural (`lm`):** Sobre las temporadas completas previas (2022-23 a 2024-25 en la validación; 2022-23 a 2025-26 en la proyección), se ajusta una regresión lineal múltiple que estima los puntos esperados $\widehat{\text{Pts}}_{ij}^{\text{FF}}$ según la localía y los ocho *Four Factors* estandarizados: $$\widehat{\text{Pts}}_{ij}^{\text{FF}} = \hat{\beta}_0 + \hat{\beta}_{\text{loc}}\,\text{Local}_{ij} + \sum_{k=1}^{4} \hat{\gamma}_k\,Z_{i,k}^{\text{off}} + \sum_{k=1}^{4} \hat{\delta}_k\,Z_{j,k}^{\text{def}}$$
+
+2.  **Etapa 2 — Actualización bayesiana (`stan_glm`):** Sobre los partidos jugados hasta el 19 de noviembre de la temporada objetivo, se ajusta un modelo lineal gaussiano bayesiano utilizando $\widehat{\text{Pts}}_{ij}^{\text{FF}}$ como *offset* (base fija) para estimar los desvíos residuales ofensivos ($u_i^{\text{off}}$) y defensivos ($v_j^{\text{def}}$) de cada franquicia, controlando por la dificultad de sus rivales iniciales ($Z^{\text{SoS}}$): $$\text{Pts}_{ij} \sim \mathcal{N}(\mu_{ij}, \sigma^2), \qquad \mu_{ij} = \widehat{\text{Pts}}_{ij}^{\text{FF}} + \alpha_0 + \theta_{\text{atq}} Z^{\text{SoS}}_i + \theta_{\text{def}} Z^{\text{SoS}}_j + u_i^{\text{off}} + v_j^{\text{def}}$$ Se imponen contrastes de suma cero sobre los equipos y distribuciones *a priori* regularizadoras $u_i^{\text{off}}, v_j^{\text{def}} \sim \mathcal{N}(0, 1)$ (junto con priors débilmente informativos en el resto de parámetros) para suavizar rachas extremas de inicio de temporada. Mediante muestreo MCMC (4 cadenas de 1.000 iteraciones, descartando la mitad de calentamiento) se obtienen $2.000$ extracciones posteriores.
+
+3.  **Simulación Monte Carlo y validación:** Con esas $2.000$ extracciones se simulan todos los partidos restantes posteriores al 19 de noviembre (`posterior_predict`) fijando $Z^{\text{SoS}} = 0$ para proyectar un calendario futuro equilibrado. Los puntos se redondean a enteros y los empates se resuelven mediante un sorteo $\text{Bernoulli}(0{,}52)$ a favor del local. Al sumar las victorias previas al corte y ordenar las conferencias en cada simulación, se obtienen las victorias esperadas, intervalos de credibilidad del 90 % y probabilidades de *Playoffs* (1°–6°) y *Play-In* (7°–10°). El desempeño fuera de muestra se validó retrospectivamente sobre la temporada **2025-26** mediante el Error Absoluto Medio (MAE) y la cobertura del intervalo del 90 %.
+
+# Resultados
+
+## Validación histórica: Temporada 2025-26
+
+Al evaluar el modelo con corte al 19 de noviembre de 2025 sobre el cierre real de la temporada regular 2025-26, se obtuvo un **Error Absoluto Medio (MAE) de `r val_26$mae` victorias** y una **cobertura del intervalo de credibilidad del 90 % igual al `r val_26$cobertura_90` %** de las franquicias.
+
+```{r fig-validacion, fig.width=8, fig.height=4.3, fig.cap="Validación NBA 2025-26: victorias proyectadas e IC 90% (azul) frente a victorias reales (rojo)."}
+val_26$tabla %>%
+  mutate(team = fct_reorder(team, W_proy)) %>%
+  ggplot(aes(y = team)) +
+  geom_pointrange(aes(x = W_proy, xmin = IC_05, xmax = IC_95), color = "#1f78b4", linewidth = 0.7) +
+  geom_point(aes(x = W_real), color = "#e31a1c", size = 2.3) +
+  facet_wrap(~conf, scales = "free_y") +
+  labs(
+    x = "Victorias totales en la temporada (82 partidos)",
+    y = NULL
+  ) +
+  theme_bw()
+```
+
+
+
+Dentro de los pocos casos que quedan por fuera de dichos intervalos destacan dos ejemplos opuestos. Por un lado, los Milwaukee Bucks tuvieron un buen arranque de 8 victorias y 7 derrotas frente a un calendario relativamente accesible (ubicándose 19.º entre los 30 equipos en exigencia según el $\text{SoS}_{\text{arranque}}$) y sosteniendo métricas de eficiencia muy sólidas en esas primeras jornadas, en línea con el rendimiento ofensivo que habían mostrado en 2024-25 (cuando registraron el segundo $\text{eFG}\%$ más alto de la liga). Al proyectar ese desempeño inicial sobre el resto de la campaña, el modelo sobreestima su cierre de temporada regular, quedando el valor real bastante por debajo del intervalo de credibilidad. Esta caída, improbable bajo los supuestos del algoritmo, se explica por un factor externo al modelo: su principal figura, Giannis Antetokounmpo, disputó el tramo inicial pero luego sufrió lesiones que lo llevaron a tener una temporada muy irregular, jugando de forma intermitente apenas 36 de los 82 partidos. En esos 36 encuentros con él en cancha, Milwaukee ganó el 47 % de los partidos, mientras que sin su presencia el porcentaje cayó al 32 %.
+
+Como contraparte aparecen los Charlotte Hornets, quienes comenzaron la temporada con un bajo récord de 4-11 pese a enfrentar un calendario muy accesible (el quinto $\text{SoS}_{\text{arranque}}$ más bajo de la liga) y exhibiendo métricas de eficiencia muy pobres en esas primeras fechas, en continuidad con lo ocurrido en 2024-25 (cuando tuvieron el peor $\text{eFG}\%$ de la NBA). Con esa señal inicial tan desfavorable, el algoritmo proyecta un cierre de temporada muy negativo; sin embargo, el equipo terminó logrando su mejor récord de los últimos 10 años. Esta recuperación (el punto más distanciado respecto a su intervalo de credibilidad en la Figura 2) responde principalmente a la evolución en la química y madurez del plantel: al inicio de la campaña, el quinteto titular estaba integrado por tres novatos en la gran mayoría de los partidos, y ese período de adaptación provocó que perdieran numerosos encuentros cerrados en los minutos finales por falta de experiencia.
+
+## Proyección de la temporada 2026-27
+
+```{r tab-este}
+proy_27$tabla %>%
+  filter(conf == "Este") %>%
+  select(
+    Equipo = team, `W Corte` = W_corte, `SoS` = SoS_arranque,
+    `W Proy.` = W_proy, `IC 5%` = IC_05, `IC 95%` = IC_95,
+    `Pos. Media` = Pos_Media, `Top 6 (%)` = Prob_Top6, `Play-In (%)` = Prob_PlayIn
+  ) %>%
+  kable(caption = "Proyección Conferencia Este - NBA 2026-27 (Corte 19/11/2026).", align = "lrrrrrrrr")
+```
+
+```{r tab-oeste}
+proy_27$tabla %>%
+  filter(conf == "Oeste") %>%
+  select(
+    Equipo = team, `W Corte` = W_corte, `SoS` = SoS_arranque,
+    `W Proy.` = W_proy, `IC 5%` = IC_05, `IC 95%` = IC_95,
+    `Pos. Media` = Pos_Media, `Top 6 (%)` = Prob_Top6, `Play-In (%)` = Prob_PlayIn
+  ) %>%
+  kable(caption = "Proyección Conferencia Oeste - NBA 2026-27 (Corte 19/11/2026).", align = "lrrrrrrrr")
+```
+
+En la Conferencia Este, los Boston Celtics se perfilan con claridad como el principal candidato a terminar en el primer lugar, registrando una posición media de 1,5 a lo largo de las simulaciones. Dentro de esta tabla llama especialmente la atención la proyección de los Washington Wizards: pese a llegar al corte con la misma cantidad de victorias que los Toronto Raptors, el modelo los ubica cuatro puestos más abajo y con un amplio intervalo de credibilidad del 90 % que va desde las 18 hasta las 38 victorias. Esta diferencia se explica principalmente porque los Raptors afrontaron un calendario inicial más exigente ($\text{SoS}_{\text{arranque}}$) que los Wizards, por lo que el ajuste bayesiano valora mejor su registro de arranque. Como visión general, la distribución proyectada del Este desciende de manera gradual, como una escalera sin saltos bruscos entre posiciones consecutivas.
+
+Pasando a la Conferencia Oeste, los Minnesota Timberwolves lideran las proyecciones para quedarse con el primer puesto, aunque en una disputa muy reñida con los San Antonio Spurs. Al comparar la zona media de ambas tablas se observa una diferencia notoria: mientras que en el Este los equipos situados entre el 7.º y el 11.º lugar se alejan progresivamente del 50 % de victorias proyectadas (con registros del 52 %, 45 % y 35 % para los puestos 7.º, 9.º y 11.º, respectivamente), en el Oeste la pelea es mucho más apretada, con porcentajes del 55 %, 50 % y 48 % en esas mismas ubicaciones, seguidos de un salto abrupto hacia el 12.º puesto, que cae al 34 %. Dado que cada franquicia disputa 52 de sus 82 partidos contra rivales de su propia conferencia, se espera que los primeros once equipos del Oeste ganen una amplia mayoría de sus cruces frente a los cuatro conjuntos del fondo —que arrastran Four Factors muy deteriorados y un bajo rendimiento inicial—, lo que termina generando ese marcado despegue entre el 11.º y el 12.º puesto.
+
+```{r fig-proy-wins, fig.width=8, fig.height=4.3, fig.cap="Victorias proyectadas e intervalo de credibilidad del 90% por conferencia (NBA 2026-27)."}
+proy_27$tabla %>%
+  mutate(team = fct_reorder(team, W_proy)) %>%
+  ggplot(aes(x = W_proy, y = team, color = conf)) +
+  geom_pointrange(aes(xmin = IC_05, xmax = IC_95), linewidth = 0.7) +
+  geom_vline(xintercept = 41, linetype = "dashed", color = "gray50") +
+  facet_wrap(~conf, scales = "free_y") +
+  scale_color_manual(values = c("Este" = "#1f78b4", "Oeste" = "#e31a1c")) +
+  labs(x = "Victorias proyectadas (82 partidos)", y = NULL) +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+```{r fig-proy-probs, fig.width=8, fig.height=4.3, fig.cap="Probabilidad de clasificación directa (1°-6°) y Play-In (7°-10°) en la NBA 2026-27."}
+proy_27$tabla %>%
+  select(conf, team, W_proy, `Playoffs directos (1°-6°)` = Prob_Top6, `Play-In (7°-10°)` = Prob_PlayIn) %>%
+  pivot_longer(cols = c(`Playoffs directos (1°-6°)`, `Play-In (7°-10°)`), names_to = "instancia", values_to = "prob") %>%
+  mutate(team = fct_reorder(team, W_proy)) %>%
+  ggplot(aes(x = prob, y = team, fill = instancia)) +
+  geom_col(position = "stack") +
+  facet_wrap(~conf, scales = "free_y") +
+  scale_fill_manual(values = c("Playoffs directos (1°-6°)" = "#1f78b4", "Play-In (7°-10°)" = "#a6bddb")) +
+  labs(x = "Probabilidad (%)", y = NULL, fill = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+Este mismo patrón de polarización en la Conferencia Oeste se refleja con claridad en las probabilidades de clasificación: entre el 11.º y el 12.º puesto se pasa de unos Dallas Mavericks con casi un 75 % de probabilidad de ingresar al Play-In (7.º–10.º lugar) a unos Los Angeles Clippers con prácticamente un 0 %. Debido a que los equipos ubicados entre el 8.º y el 11.º puesto están separados por apenas un par de victorias en la proyección media (mientras que el 12.º queda más de diez triunfos por detrás), once franquicias compiten en la práctica por los diez cupos de postemporada del Oeste. Por otro lado, tal como se planteó en la motivación del estudio, el desequilibrio entre conferencias permite que equipos con balances negativos accedan a la definición: el caso más notorio es el de los Indiana Pacers (10.º en el Este), a quienes el modelo proyecta un récord de 34-48 y una probabilidad del 67 % de entrar al Play-In, prácticamente idéntica al 68 % de los Golden State Warriors (10.º en el Oeste), pese a que estos últimos alcanzan un registro muy superior de 40-42.
+
+# Discusión y limitaciones
+
+La limitación más influyente que afecta la precisión de nuestro método de estimación es que no se contemplan las lesiones de los jugadores. Esto repercute directamente en los Four Factors, ya que la presencia o ausencia en cancha de un jugador determinante (o de varias piezas clave de la rotación) genera una fuerte variabilidad en estas métricas. Como se señaló en la sección de resultados al analizar el caso de Giannis Antetokounmpo, la baja prolongada de una figura muy completa en todos los ámbitos del juego provoca una caída marcada en el rendimiento del equipo cuando el plantel no logra reemplazar todo lo que aporta.
+
+Otro factor relevante son los traspasos a mitad de temporada (trade deadline). Mientras que asumimos que los movimientos de pretemporada ya quedan captados en el desempeño del arranque (a través de los Four Factors iniciales y del $\text{SoS}_{\text{arranque}}$), al no actualizar la información de los planteles más allá de la fecha de corte resulta imposible incorporar el impacto de las incorporaciones o salidas posteriores.
+
+Un aspecto que asume el modelo es que el desempeño y la intensidad de todos los equipos se mantienen constantes a lo largo de la fase regular, sin que cambie su forma de jugar a medida que se acerca el cierre de la temporada. En la práctica esto no ocurre: en las últimas semanas, cuando los puestos de Playoffs y Play-In están más disputados que nunca, aumenta el incentivo por ganar; como contraparte, los equipos ya eliminados suelen dar minutos a jugadores más jóvenes y ampliar sus rotaciones (tanking) para mejorar sus probabilidades de obtener el primer pick en la lotería del Draft.
+
+Como línea de trabajo futuro para superar las limitaciones asociadas a las lesiones y los traspasos a mitad de temporada, sería valioso extender este enfoque agregado a nivel de franquicia hacia un modelo de abajo hacia arriba (bottom-up) basado en el rendimiento individual de los jugadores. En esta dirección (tal como presentaron egresados de la carrera en una charla brindada en el curso), la estimación de métricas como el RAPM (Regularized Adjusted Plus-Minus, Sill, 2010) permite aislar el impacto ofensivo y defensivo neto de cada jugador por cada 100 posesiones mediante regresión regularizada sobre las alineaciones en cancha. Al ponderar esas estimaciones individuales por la proyección de minutos disponibles de cada integrante del plantel, el modelo podría actualizar automáticamente la fuerza esperada de un equipo ante bajas prolongadas, retornos de figuras o movimientos en el mercado de pases, sin depender únicamente de las métricas colectivas acumuladas en las primeras jornadas.
+
+# Conclusiones
+
+Respondiendo a la pregunta que motivó todo este análisis "¿La tendencia que muestra un equipo en el arranque explica con certeza cómo va a terminar la temporada regular?", concluimos que el rendimiento inicial no permite asegurar una posición exacta en la tabla, pero sí ofrece una estimación confiable de las probabilidades de cada franquicia de clasificar directamente a Playoffs, disputar el Play-In o quedar eliminada. Como quedó reflejado en la validación histórica (con un error medio de 4,69 victorias y un 80 % de cobertura), resulta imposible predecir con exactitud el puesto final debido a la variabilidad residual y a factores aleatorios o externos que el modelo no logra captar tras la fecha de corte, tales como lesiones, traspasos, jugadores que se destapan, cambios en el funcionamiento colectivo o rachas atípicas.
+
+En nuestra opinión, los primeros puestos del Este y del Oeste quedarán en manos de los Detroit Pistons y los San Antonio Spurs, discrepando parcialmente con la estimación puntual del modelo. Consideramos que el aporte más robusto del trabajo reside en las probabilidades asignadas a cada franquicia para acceder a cada fase de la postemporada.
+
+Una observación adicional a tener en cuenta es la proyección de los Indiana Pacers, a quienes vemos como uno de los principales candidatos a sorprender al alza respecto a lo estimado por el algoritmo. Su jugador franquicia, Tyrese Haliburton, se perdió toda la temporada 2025-26 tras sufrir una rotura del tendón de Aquiles en las Finales de 2025 (ausencia que llevó al equipo de ocupar el 4.º lugar del Este en 2024-25 a caer al 14.º puesto en 2025-26) y, luego de disputar apenas cuatro encuentros al inicio de la 2026-27, padeció una lesión muscular a fines de octubre que lo marginó durante todo el tramo previo a la fecha de corte del 19 de noviembre. Dado que el modelo proyecta el resto de la campaña fijando los Four Factors observados en esas primeras jornadas (sin capturar la disponibilidad individual ni el impacto estructural de la reincorporación progresiva de su principal organizador ofensivo), la estimación de 34 victorias probablemente subestime el techo competitivo del equipo en la segunda mitad del calendario.
+
+# Uso de herramientas de inteligencia artificial y responsabilidad
+
+Para la elaboración de este trabajo se utilizaron herramientas de inteligencia artificial generativa (modelos de lenguaje) como apoyo en la estructuración y depuración de scripts en R (web scraping, manipulación de datos,metodología de simulaciones y visualización con `ggplot2`), en la organización de la estructura reproducible del proyecto en Quarto y en la revisión de estilo y redacción del informe.
+
+**Declaración de responsabilidad:** Los autores (Alex Brion y Franco Giarretto) han revisado, verificado y validado la totalidad del código, los datos procesados, los resultados estadísticos y el contenido textual presentados en este informe, asumiendo plena responsabilidad por su exactitud e integridad académica.
+
+\newpage
+
+# Anexo {.unnumbered}
+
+```{r tab-anexo-val}
+val_26$tabla %>%
+  select(
+    Conf. = conf, Equipo = team, `W Corte` = W_corte, `SoS` = SoS_arranque,
+    `W Proy.` = W_proy, `IC 5%` = IC_05, `IC 95%` = IC_95, `W Real` = W_real, Error
+  ) %>%
+  kable(caption = "Detalle completo de validación por franquicia - Temporada 2025-26.", align = "llrrrrrrr")
+```

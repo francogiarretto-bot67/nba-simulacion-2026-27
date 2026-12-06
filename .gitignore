@@ -1,0 +1,11 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+borradores/
+*_files/
+*.aux
+*.log
+*.out
+*.toc
+*.tex
